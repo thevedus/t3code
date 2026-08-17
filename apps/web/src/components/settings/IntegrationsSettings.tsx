@@ -54,6 +54,8 @@ import {
   MenuSubTrigger,
   MenuTrigger,
 } from "../ui/menu";
+import { readLocalApi } from "~/localApi";
+
 import { toastManager } from "../ui/toast";
 import {
   AlertDialog,
@@ -117,7 +119,7 @@ const zoomLabel = (zoomFactor: number) => `${Math.round(zoomFactor * 100)}%`;
  * it. Anything unrecognised reads as a plain read failure rather than leaking
  * the raw message into a toast.
  */
-const importFailureReason = (cause: unknown): BrowserImportFailureReason => {
+export const importFailureReason = (cause: unknown): BrowserImportFailureReason => {
   const message = String((cause as { message?: unknown } | undefined)?.message ?? "");
   return (
     BrowserImportFailureReason.literals.find((reason) => message.includes(`failed: ${reason}.`)) ??
@@ -520,6 +522,14 @@ function DesktopOnlyBrowserDefaults({ children }: { readonly children: ReactNode
  * files, and the answer changes while the app is running (quitting the browser
  * clears `browserRunning`), so a value cached at mount would go stale.
  */
+/**
+ * Opens System Settings → Privacy & Security → Full Disk Access. The scheme is
+ * unchanged from the old System Preferences and still resolves on Ventura and
+ * later.
+ */
+const FULL_DISK_ACCESS_SETTINGS_URL =
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFilesAccess";
+
 function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   const userProfiles = useClientSettings((settings) => settings.browserProfiles);
   const defaultProfileId = useClientSettings((settings) => settings.browserDefaultProfileId);
@@ -527,6 +537,17 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
   const environmentId = usePrimaryEnvironment()?.environmentId;
   const [sources, setSources] = useState<ReadonlyArray<BrowserImportSource> | null>(null);
   const [busy, setBusy] = useState(false);
+  // Reading Safari's cookies needs Full Disk Access, which the user won't have
+  // granted before their first import — so this is an expected step, not an
+  // error. The whole request is held so the dialog's confirm button can run
+  // the import itself once access is on, instead of sending the user back to
+  // the menu.
+  const [pendingFullDiskAccessImport, setPendingFullDiskAccessImport] = useState<{
+    readonly source: BrowserImportSource;
+    readonly sourceProfileDirectory: string;
+    readonly targetProfileId: string;
+    readonly targetName: string;
+  } | null>(null);
   const [profilePendingRemoval, setProfilePendingRemoval] = useState<BrowserProfile | null>(null);
 
   const profiles = resolveBrowserProfiles(userProfiles);
@@ -653,10 +674,20 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
         });
       })
       .catch((cause: unknown) => {
+        const reason = importFailureReason(cause);
+        if (reason === "needsFullDiskAccess") {
+          setPendingFullDiskAccessImport({
+            source,
+            sourceProfileDirectory,
+            targetProfileId,
+            targetName,
+          });
+          return;
+        }
         toastManager.add({
           type: "error",
           title: `Could not import from ${source.name}`,
-          description: BROWSER_IMPORT_FAILURE_COPY[importFailureReason(cause)],
+          description: BROWSER_IMPORT_FAILURE_COPY[reason],
         });
       })
       .finally(() => setBusy(false));
@@ -878,6 +909,50 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
               }}
             >
               Remove profile
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+      <AlertDialog
+        open={pendingFullDiskAccessImport !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingFullDiskAccessImport(null);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Let T3 Code read Safari's cookies</AlertDialogTitle>
+            <AlertDialogDescription>
+              Safari keeps your cookies somewhere only apps with Full Disk Access can reach. Turn
+              that on for T3 Code in System Settings, then come back and finish the import.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <Button
+              variant="outline"
+              onClick={() =>
+                void readLocalApi()
+                  ?.shell.openExternal(FULL_DISK_ACCESS_SETTINGS_URL)
+                  .catch(() => undefined)
+              }
+            >
+              Open System Settings
+            </Button>
+            <Button
+              onClick={() => {
+                const pending = pendingFullDiskAccessImport;
+                setPendingFullDiskAccessImport(null);
+                if (pending) {
+                  runImport(
+                    pending.source,
+                    pending.sourceProfileDirectory,
+                    pending.targetProfileId,
+                    pending.targetName,
+                  );
+                }
+              }}
+            >
+              I've turned it on
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
